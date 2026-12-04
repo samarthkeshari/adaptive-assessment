@@ -65,10 +65,12 @@ class StubLLM(LLMProvider):
         super().__init__("stub-model")
         self.calls = []
         self.prompts = []
+        self.systems = []
 
     async def _complete_json(self, system, prompt, schema, *, effort, max_tokens, attachments=None):
         self.last_attachments = attachments
         self.prompts.append(prompt)
+        self.systems.append(system)
         props = schema["properties"]
         self.calls.append(next(iter(props)))
         if "readable" in props:  # question analysis (seeded sessions)
@@ -92,6 +94,10 @@ class StubLLM(LLMProvider):
                 "concepts": [{"name": "Equivalent fractions", "area": "Number & Operations", "role": "rewrite 1/2"}],
                 "time_limit_seconds": 90,
             }
+            if "passage" in props:  # English item
+                out.update(passage="Sam walked to school.", question_text="Complete: Yesterday Sam _____ to school.",
+                           correct_answer="A" if mc else "went", accepted_answers=[] if mc else ["Went."],
+                           choices=["went", "goed", "gone", "going"] if mc else [])
         elif "error_concept" in props:
             ids = props["error_concept"]["enum"]
             out = {"is_correct": False, "misconception": "adds numerators and denominators",
@@ -351,7 +357,7 @@ def test_topics_and_session_time_limit():
     with TestClient(server.app) as c:
         listing = c.get("/api/topics", params={"grade": "5"}).json()
         assert listing["custom"] == [] and any(st["strand"] == "Algebra" for st in listing["predefined"])
-        assert len(c.get("/api/topics").json()["predefined"]) == len(topics.PREDEFINED)
+        assert len(c.get("/api/topics").json()["predefined"]) == len(topics.PREDEFINED["math"])
 
         # A brand-new topic is saved and offered from then on; predefined ones are not duplicated.
         c.post("/api/tests", json={"student_name": "Ann", "topic": "  Tessellations  ", "grade": "5", "num_questions": 3})
@@ -711,6 +717,193 @@ def test_seed_question_sessions():
     assert Memory(data_dir).sessions[tid]["seed"]["question_text"] == a["question_text"]
 
 
+def test_english_subject():
+    from backend.engine import subjects, topics
+    from backend.engine.grader import local_text_match
+
+    # Subjects and topics are separate lists.
+    eng = {t for st in topics.predefined_for("3", "english") for t in st["topics"]}
+    assert "Verbs and verb tenses" in eng and "Fractions" not in eng and "Modifiers, parallelism and style" not in eng
+    assert topics.is_predefined("context clues", "english") and not topics.is_predefined("context clues")
+    assert {s["key"] for s in subjects.public_list()} == {"math", "english"}
+    assert not subjects.get("english").visual_explanations and subjects.get(None).key == "math"
+
+    # English answers: capitalization/punctuation matter unless the key is lowercase.
+    assert local_text_match("went", ["went"]) and local_text_match("Went.", ["went"])
+    assert local_text_match("  She  went home. ", ["She went home."]) and local_text_match("She went home", ["She went home."])
+    assert not local_text_match("she went home.", ["She went home."]), "capitalization can be the point"
+    assert not local_text_match("goed", ["went"]) and not local_text_match("", ["went"])
+
+    data_dir = Path(tempfile.mkdtemp())
+    llm = StubLLM()
+    server.app.state.agent = AssessmentAgent(llm, Memory(data_dir))
+    with TestClient(server.app) as c:
+        assert {s["key"] for s in c.get("/api/subjects").json()["subjects"]} == {"math", "english"}
+        listing = c.get("/api/topics", params={"grade": "3", "subject": "english"}).json()
+        assert any(st["strand"] == "Reading Comprehension" for st in listing["predefined"])
+        assert c.get("/api/topics", params={"subject": "french"}).status_code == 422
+
+        # A math session first, so we can check the subjects stay apart.
+        m = c.post("/api/tests", json={"student_name": "Maya", "topic": "Fractions", "grade": "5", "num_questions": 3}).json()["test_id"]
+        q = c.post(f"/api/tests/{m}/next").json()["question"]
+        assert q["subject"] == "math" and q["passage"] == ""
+        c.post(f"/api/tests/{m}/answer", json={"idx": 0, "answer": "0.75" if q["answer_format"] != "multiple_choice" else "A"})
+        c.post(f"/api/tests/{m}/finish")
+
+        tid = c.post("/api/tests", json={"student_name": "Maya", "subject": "english", "topic": "Verb tenses on holiday",
+                                         "grade": "3", "num_questions": 4, "reattempts": 1}).json()["test_id"]
+        s = server.app.state.agent.memory.sessions[tid]
+        cmap = server.app.state.agent.memory.concept_maps[s["concept_map_key"]]
+        assert s["subject"] == "english" and s["purpose"] == "assess" and cmap["key"].startswith("english|")
+        assert all(cn["id"].startswith("en-") for cn in cmap["concepts"]), "English concepts are namespaced"
+        assert "English" in llm.systems[-1] and "K-12 mathematics" not in llm.systems[-1]
+        assert c.get("/api/topics", params={"subject": "english"}).json()["custom"] == ["Verb tenses on holiday"]
+        assert c.get("/api/topics").json()["custom"] == []
+
+        q = c.post(f"/api/tests/{tid}/next").json()["question"]
+        assert q["subject"] == "english" and q["passage"] == "Sam walked to school."
+        assert "English" in llm.systems[-1] and "Passages" in llm.systems[-1] and "No audio" not in llm.prompts[-1]
+        assert "in English" in llm.prompts[-1] and "math" not in llm.prompts[-1].lower()
+        assert c.post(f"/api/tests/{tid}/items/0/visual").status_code in (400, 409)
+        # A near miss goes to the LLM judge (stub says wrong), an exact match is graded locally.
+        ans = "goed" if q["answer_format"] == "short_answer" else "B"
+        fb = c.post(f"/api/tests/{tid}/answer", json={"idx": 0, "answer": ans}).json()
+        assert fb["retry"] is True and fb["hint"], fb
+        ans = "went" if q["answer_format"] == "short_answer" else "A"
+        fb = c.post(f"/api/tests/{tid}/answer", json={"idx": 0, "answer": ans}).json()
+        assert fb["is_correct"] and fb["attempt_count"] == 2
+        assert c.post(f"/api/tests/{tid}/items/0/visual").status_code == 400, "no picture explanations for English"
+        qs = c.get("/api/students/Maya/questions").json()["sessions"]
+        assert {x["subject"] for x in qs} == {"math", "english"}
+        assert [x for x in qs if x["subject"] == "english"][0]["questions"][0]["passage"]
+
+        for i in range(1, 4):
+            q = c.post(f"/api/tests/{tid}/next").json()["question"]
+            c.post(f"/api/tests/{tid}/answer", json={"idx": i, "answer": "went" if q["answer_format"] != "multiple_choice" else "A"})
+        d = c.post(f"/api/tests/{tid}/finish").json()
+        assert d["subject"] == "english" and "English teacher" in llm.systems[-1]
+        assert {h["subject"] for h in c.get("/api/students/Maya/tests").json()["tests"]} == {"math", "english"}
+
+        # Progress is per subject: no concept leaks from one into the other.
+        pe = c.get("/api/students/Maya/progress", params={"subject": "english"}).json()
+        pm = c.get("/api/students/Maya/progress").json()
+        assert pe["subject"] == "english" and pm["subject"] == "math"
+        assert pe["concepts"] and all(x["id"].startswith("en-") for x in pe["concepts"])
+        assert pm["concepts"] and not any(x["id"].startswith("en-") for x in pm["concepts"])
+        assert pe["summary"]["sessions_completed"] == 1 and pm["summary"]["sessions_completed"] == 1
+        s1 = c.post("/api/students/Maya/progress/summary", params={"subject": "english"}).json()
+        assert s1["coach_summary"] and "English" in llm.systems[-1]
+        assert c.get("/api/students/Maya/progress").json()["coach_summary"] is None, "summaries are per subject"
+
+    replayed = Memory(data_dir)
+    assert replayed.sessions[tid]["subject"] == "english" and replayed.sessions[m]["subject"] == "math"
+    assert [t["subject"] for t in replayed.custom_topics] == ["english"]
+
+
+def test_practice_reinforcement():
+    # Selector: practice goes after weak spots (prerequisites first); assess keeps measuring.
+    cmap = {"concepts": [
+        {"id": "a", "name": "A", "area": "N", "description": "", "prerequisites": [], "external": False},
+        {"id": "b", "name": "B", "area": "N", "description": "", "prerequisites": ["a"], "external": False},
+        {"id": "c", "name": "C", "area": "N", "description": "", "prerequisites": [], "external": False},
+    ]}
+    prior = {"a": {"theta": 7.5, "evidence": 1.0}, "b": {"theta": 3.0, "evidence": 1.0},
+             "c": {"theta": 5.0, "evidence": 1.0}}
+    prof = ProficiencyModel(prior, 5.0)
+    spec = selector.select_next(cmap, prof, [], {"b": ["mixed up the rule"]}, None, "english", "practice")
+    assert spec["mode"] == "reinforce" and spec["primary"]["id"] == "b", spec
+    assert spec["difficulty"] >= 3 and "weak in earlier sessions" in spec["rationale"]
+    assert spec["perspective"] in subjects_perspectives("english")
+    # Assess mode ignores remembered weakness except as a nudge: it explores, never "reinforce".
+    assert selector.select_next(cmap, ProficiencyModel(prior, 5.0), [], {}, None, "english")["mode"] != "reinforce"
+
+    # A confirmed gap keeps being practiced; a secure concept is only a refresher.
+    prof = ProficiencyModel()
+    for cid, outcomes in (("g", [0.0, 0.0, 0.0]), ("s", [1.0, 1.0, 1.0])):
+        for o in outcomes:
+            prof.apply({cid: 1.0}, 5, o)
+    cmap2 = {"concepts": [
+        {"id": "g", "name": "G", "area": "N", "description": "", "prerequisites": [], "external": False},
+        {"id": "s", "name": "S", "area": "N", "description": "", "prerequisites": [], "external": False}]}
+    assert prof.get("g").mastery == "gap" and prof.get("s").mastery == "secure"
+    picks = []
+    items = []
+    for _ in range(4):
+        sp = selector.select_next(cmap2, prof, items, {}, None, "math", "practice")
+        items.append({"spec": sp, "item": {}, "response": {}})
+        picks.append((sp["primary"]["id"], sp["mode"]))
+    assert picks.count(("g", "reinforce")) >= 2, picks      # the gap keeps coming back...
+    assert picks[0] == ("g", "reinforce"), picks             # ...and comes first
+    assert ("g", "stretch") not in picks and picks.count(("s", "stretch")) <= 2, picks
+
+
+def subjects_perspectives(key):
+    from backend.engine import subjects
+    return subjects.get(key).perspectives
+
+
+def test_practice_sessions_end_to_end():
+    data_dir = Path(tempfile.mkdtemp())
+    llm = StubLLM()
+    server.app.state.agent = AssessmentAgent(llm, Memory(data_dir))
+    with TestClient(server.app) as c:
+        assert c.get("/api/students/Maya/practice-suggestions").json() == {"suggestions": []}
+        tid = c.post("/api/tests", json={"student_name": "Maya", "subject": "english", "topic": "Verbs and verb tenses",
+                                         "grade": "3", "num_questions": 3}).json()["test_id"]
+        for i in range(3):  # all wrong: gaps for the practice session to find
+            q = c.post(f"/api/tests/{tid}/next").json()["question"]
+            c.post(f"/api/tests/{tid}/answer", json={"idx": i, "answer": "goed" if q["answer_format"] != "multiple_choice" else "B"})
+        c.post(f"/api/tests/{tid}/finish")
+        sug = c.get("/api/students/Maya/practice-suggestions").json()["suggestions"]
+        assert sug and sug[0]["topic"] == "Verbs and verb tenses" and sug[0]["subject"] == "english"
+        assert sug[0]["focus"] and sug[0]["gaps"] >= 1
+
+        # Practice on the suggested topic: reuses the map, starts from remembered ability, reinforces.
+        n_maps = llm.calls.count("topic_summary")
+        pid = c.post("/api/tests", json={"student_name": "Maya", "subject": sug[0]["subject"], "topic": sug[0]["topic"],
+                                         "grade": sug[0]["grade"], "num_questions": 3, "purpose": "practice",
+                                         "reattempts": 1}).json()["test_id"]
+        assert llm.calls.count("topic_summary") == n_maps
+        ps = server.app.state.agent.memory.sessions[pid]
+        assert ps["purpose"] == "practice" and ps["prior"]
+        q = c.post(f"/api/tests/{pid}/next").json()["question"]
+        assert q["purpose"] == "practice" and "REINFORCEMENT" in llm.prompts[-1]
+        assert "practice set" in llm.prompts[-1]
+        fb = c.post(f"/api/tests/{pid}/answer", json={"idx": 0, "answer": "went" if q["answer_format"] != "multiple_choice" else "A"}).json()
+        assert fb["is_correct"] and fb["mode"] == "reinforce", fb
+        for i in range(1, 3):
+            q = c.post(f"/api/tests/{pid}/next").json()["question"]
+            c.post(f"/api/tests/{pid}/answer", json={"idx": i, "answer": "went" if q["answer_format"] != "multiple_choice" else "A"})
+        d = c.post(f"/api/tests/{pid}/finish").json()
+        assert d["purpose"] == "practice" and "practice session" in llm.systems[-1]
+        assert "starting estimate" in llm.prompts[-1] and "PRACTICE SESSION" in llm.prompts[-1]
+        hist = {t["id"]: t for t in c.get("/api/students/Maya/tests").json()["tests"]}
+        assert hist[pid]["purpose"] == "practice" and hist[tid]["purpose"] == "assess"
+        trend = c.get("/api/students/Maya/progress", params={"subject": "english"}).json()["ability_trend"]
+        assert [t["purpose"] for t in trend] == ["assess", "practice"]
+        assert trend[1]["ability"] > trend[0]["ability"], "reinforcement raised the estimate"
+        assert c.post("/api/tests", json={"student_name": "Maya", "topic": "x", "grade": "3",
+                                          "purpose": "cram"}).status_code == 422
+
+    assert Memory(data_dir).sessions[pid]["purpose"] == "practice"
+
+
+def test_legacy_sessions_are_math():
+    """Event logs written before subjects existed (no subject/purpose) still load as math."""
+    data_dir = Path(tempfile.mkdtemp())
+    llm = StubLLM()
+    server.app.state.agent = AssessmentAgent(llm, Memory(data_dir))
+    with TestClient(server.app) as c:
+        tid = c.post("/api/tests", json={"student_name": "Old", "topic": "Fractions", "grade": "5", "num_questions": 3}).json()["test_id"]
+    events = data_dir / "students" / "old" / "events.jsonl"
+    rows = [json.loads(l) for l in events.read_text().splitlines()]
+    for r in rows:
+        r.pop("subject", None), r.pop("purpose", None)
+    events.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    s = Memory(data_dir).sessions[tid]
+    assert s["subject"] == "math" and s["purpose"] == "assess"
+
+
 if __name__ == "__main__":
     test_llm_layer()
     test_anthropic_key_helper_and_fallback_retry()
@@ -723,4 +916,8 @@ if __name__ == "__main__":
     test_question_history()
     test_timer_modes()
     test_seed_question_sessions()
+    test_english_subject()
+    test_practice_reinforcement()
+    test_practice_sessions_end_to_end()
+    test_legacy_sessions_are_math()
     print("All offline tests passed.")

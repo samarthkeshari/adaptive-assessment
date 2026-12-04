@@ -3,12 +3,16 @@
 Multiple choice: the chosen distractor's diagnostic tells us the misconception and the
 concept it implicates. Short answer: local equivalence check first; otherwise the LLM
 judges correctness and diagnoses the likely misconception and implicated concept.
+English text answers are matched strictly locally (capitalization, spelling and punctuation
+can be the very thing being tested); near misses go to the LLM, which decides.
 """
 
 import re
 from fractions import Fraction
 
 from backend.llm import LLMProvider
+
+from . import subjects
 
 LETTERS = "ABCDEF"
 
@@ -53,6 +57,24 @@ def local_match(answer: str, keys: list[str]) -> bool:
     return False
 
 
+def local_text_match(answer: str, keys: list[str]) -> bool:
+    """English answers: same words, spelling and punctuation as a key (extra spaces and a
+    missing final period don't matter). Case may differ only when the key itself is lowercase,
+    since capitalization is often what a question tests."""
+    def squash(x: str) -> str:
+        return re.sub(r"\s+", " ", x.strip())
+
+    a = squash(answer)
+    if not a:
+        return False
+    for key in keys:
+        k = squash(key)
+        for x, y in ((a, k), (a.rstrip("."), k.rstrip("."))):
+            if x == y or (k == k.lower() and x.lower() == y.lower()):
+                return True
+    return False
+
+
 def judge_schema(concept_ids: list[str]) -> dict:
     return {
         "type": "object",
@@ -67,8 +89,9 @@ def judge_schema(concept_ids: list[str]) -> dict:
     }
 
 
-async def grade(llm: LLMProvider, spec: dict, item: dict, answer: str) -> dict:
+async def grade(llm: LLMProvider, spec: dict, item: dict, answer: str, subject: str = "math") -> dict:
     """Returns {is_correct, misconception, error_concept, note}."""
+    sub = subjects.get(subject)
     answer = (answer or "").strip()
     result = {"is_correct": False, "misconception": "", "error_concept": "", "note": ""}
     if not answer:
@@ -86,21 +109,32 @@ async def grade(llm: LLMProvider, spec: dict, item: dict, answer: str) -> dict:
                 "error_concept": diag.get("concept_id", ""),
                 "note": "That choice isn't right."}
 
-    if local_match(answer, [item["correct_answer"], *item["accepted_answers"]]):
+    match = local_text_match if sub.text_answers else local_match
+    if match(answer, [item["correct_answer"], *item["accepted_answers"]]):
         return {**result, "is_correct": True, "note": "Matches the answer key."}
 
     concepts = [spec["primary"], *spec["secondary"]]
     concept_lines = "\n".join(f"- {c['id']}: {c['name']}" for c in concepts)
-    prompt = f"""Decide whether the student's answer is mathematically equivalent to the answer key
-and satisfies what the question asked for. Accept equivalent forms and reasonable rounding the
-question allows. Reject answers that are wrong, incomplete, or in an explicitly prohibited form.
+    if sub.text_answers:
+        rules = ("Accept another wording only if it fully does what the question asks. Be strict about "
+                 "spelling, capitalization, punctuation and word form when the question tests them; "
+                 "be lenient about them when it doesn't. Reject answers that are wrong, incomplete, "
+                 "or that keep the error the question asks to fix.")
+        example, slip = "used a plural verb with a singular subject", "typo"
+    else:
+        rules = ("Accept equivalent forms and reasonable rounding the question allows. Reject answers "
+                 "that are wrong, incomplete, or in an explicitly prohibited form.")
+        example, slip = "added numerators and denominators separately", "arithmetic typo"
+    passage = f"Passage: {item['passage']}\n" if item.get("passage") else ""
+    prompt = f"""Decide whether the student's answer is {sub.equivalence} and satisfies what the
+question asked for. {rules}
 
 If it is wrong, diagnose the most likely misconception or error that produces exactly this
-answer (be specific, e.g. "added numerators and denominators separately"), and which concept
-id it reveals a gap in. If it looks like a slip (arithmetic typo) say so. If correct, leave
+answer (be specific, e.g. "{example}"), and which concept
+id it reveals a gap in. If it looks like a slip ({slip}) say so. If correct, leave
 misconception and error_concept empty.
 
-Question: {item['question_text']}
+{passage}Question: {item['question_text']}
 Required form: {item['answer_hint']}
 Answer key: {item['correct_answer']} (also accepted: {', '.join(item['accepted_answers']) or 'none'})
 Worked solution: {' | '.join(item['solution_steps'])}
@@ -112,7 +146,7 @@ Student answer: {answer}
 The student may get another try, so neither "note" nor "misconception" may state or hint at the
 correct answer or its value; describe only the mistaken reasoning."""
     verdict = await llm.generate_json(
-        "You are a precise, fair math grader and diagnostician.", prompt,
+        sub.grader, prompt,
         judge_schema([c["id"] for c in concepts]), effort="low", max_tokens=4000,
     )
     if verdict["is_correct"]:

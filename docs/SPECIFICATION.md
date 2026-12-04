@@ -1,4 +1,4 @@
-# Adaptive Math Assessment Agent: Specification
+# Adaptive Test (math and English): Specification
 
 | | |
 |---|---|
@@ -11,7 +11,7 @@
 
 ## 1. Purpose
 
-The Adaptive Math Assessment Agent assesses a K–12 student's mathematical proficiency
+The Adaptive Test (math and English) assesses a K–12 student's mathematical proficiency
 **concept by concept**. It doesn't serve a fixed or random set of questions. It builds a
 model of what the student knows, identifies gaps in fundamental concepts and where they
 start, and chooses each next problem to learn the most. It changes difficulty and complexity

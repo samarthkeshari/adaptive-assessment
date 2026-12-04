@@ -1,4 +1,4 @@
-"""Backend API for the Adaptive Math Assessment Agent; also serves the frontend.
+"""Backend API for the Adaptive Test (math and English); also serves the frontend.
 
 Run from the project root with a single worker (memory is held in-process, backed by JSONL):
     uvicorn backend.main:app
@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from backend.engine import topics
+from backend.engine import subjects, topics
 from backend.engine.agent import AgentError, AssessmentAgent
 from backend.llm import get_provider
 from backend.storage.memory import Memory
@@ -32,7 +32,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Adaptive Math Assessment Agent", lifespan=lifespan)
+app = FastAPI(title="Adaptive Assessment Agent (math and English)", lifespan=lifespan)
 # The frontend is plain static files; index.html loads them from /static/.
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
@@ -48,6 +48,9 @@ def agent() -> AssessmentAgent:
 
 class StartRequest(BaseModel):
     student_name: str = Field(min_length=1, max_length=80)
+    subject: Literal["math", "english"] = "math"
+    # "assess" finds the student's level; "practice" reinforces the weak concepts found earlier.
+    purpose: Literal["assess", "practice"] = "assess"
     topic: str = Field(default="", max_length=120)  # not needed when a seed question is given
     grade: str = Field(min_length=1, max_length=20)
     num_questions: int = Field(default=10, ge=3, le=25)
@@ -71,6 +74,7 @@ class StartRequest(BaseModel):
 
 
 class AnalyzeRequest(BaseModel):
+    subject: Literal["math", "english"] = "math"
     grade: str = Field(min_length=1, max_length=20)
     question_text: str = Field(default="", max_length=5000)
     # Optional upload: {name, media_type, data: base64}. Images/PDF are read by the model.
@@ -92,25 +96,32 @@ def config() -> dict:
     return agent().llm.describe()
 
 
+@app.get("/api/subjects")
+def list_subjects() -> dict:
+    return {"subjects": subjects.public_list()}
+
+
 @app.get("/api/topics")
-def list_topics(grade: str | None = None) -> dict:
+def list_topics(grade: str | None = None, subject: Literal["math", "english"] = "math") -> dict:
     """Predefined topics for a grade (all grades if omitted) plus topics students have added."""
-    return {"predefined": topics.predefined_for(grade),
-            "custom": sorted({t["topic"] for t in agent().memory.custom_topics}, key=str.lower)}
+    return {"predefined": topics.predefined_for(grade, subject),
+            "custom": agent().memory.custom_topic_names(subject)}
 
 
 @app.post("/api/tests")
 async def start_test(req: StartRequest) -> dict:
     sid = await agent().start(req.student_name.strip(), " ".join(req.topic.split()), req.grade.strip(),
                               req.num_questions, req.time_limit_minutes, req.reattempts,
-                              req.timer_mode, req.seconds_per_question, req.seed)
+                              req.timer_mode, req.seconds_per_question, req.seed, req.subject,
+                              req.purpose)
     return {"test_id": sid}
 
 
 @app.post("/api/questions/analyze")
 async def analyze_question(req: AnalyzeRequest) -> dict:
     """Read a typed or uploaded question: transcription, concepts, structure, difficulty."""
-    return await agent().analyze_question(req.grade.strip(), req.question_text, req.attachment)
+    return await agent().analyze_question(req.grade.strip(), req.question_text, req.attachment,
+                                          req.subject)
 
 
 @app.post("/api/tests/{test_id}/next")
@@ -166,10 +177,16 @@ def student_questions(name: str) -> dict:
 
 
 @app.get("/api/students/{name}/progress")
-def student_progress(name: str) -> dict:
-    return agent().progress(name)
+def student_progress(name: str, subject: Literal["math", "english"] = "math") -> dict:
+    return agent().progress(name, subject)
 
 
 @app.post("/api/students/{name}/progress/summary")
-async def student_progress_summary(name: str) -> dict:
-    return await agent().write_progress_summary(name)
+async def student_progress_summary(name: str, subject: Literal["math", "english"] = "math") -> dict:
+    return await agent().write_progress_summary(name, subject)
+
+
+@app.get("/api/students/{name}/practice-suggestions")
+def student_practice_suggestions(name: str) -> dict:
+    """Topics where reinforcement would help most (all subjects), from the latest results."""
+    return {"suggestions": agent().practice_suggestions(name)}

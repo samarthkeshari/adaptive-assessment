@@ -12,7 +12,8 @@ import hashlib
 from backend.llm import LLMProvider
 from backend.llm.base import validate
 
-from .concept_map import normalize_concept_map, slugify
+from . import subjects
+from .concept_map import concept_id, normalize_concept_map
 from .proficiency import clamp_difficulty
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -83,30 +84,49 @@ ANALYSIS_SCHEMA = {
 }
 
 SYSTEM = """\
-You are a K-12 mathematics assessment designer. You are given ONE math question (typed, or in an
+You are a {analyst}. You are given ONE {thing} (typed, or in an
 attached image or PDF). Analyze it so that an adaptive assessment can test the same concepts
 with problems of the same structure.
 
-- readable: false if there's no legible math question (then explain in "problem" and fill the
+- readable: false if there's no legible {noun} (then explain in "problem" and fill the
   other fields minimally); otherwise true and "problem" is "".
-- question_text: the full question transcribed exactly, in plain text with Unicode math
-  (×, ÷, −, ², √, π, ≤, ≥) and fractions as a/b; describe any figure or table in words. If several
-  questions are present, use the first complete one.
-- topic: a short name for what it practises (e.g. "Adding fractions with unlike denominators").
+- question_text: the full question transcribed exactly, in plain text{transcribe}; describe any
+  figure or table in words. If several questions are present, use the first complete one.
+- topic: a short name for what it practises (e.g. {topic_example}).
 - suggested_grade: the grade it best fits: "K" or "1".."12".
 - concepts: 4-8 fundamental concepts, ordered from most foundational to most advanced. Include
   every concept the question itself uses (in_question = true) and the key prerequisites a student
   needs (in_question = false). prerequisites lists EXACT names from this list.
 - primary_concept: the EXACT name of the main concept the question assesses.
-- connected_areas: 2-4 concepts from other strands of math that combine naturally with it.
-- structure: problem_type (word = real-world context; direct = math stated directly);
+- connected_areas: 2-4 concepts from other strands of {label} that combine naturally with it.
+- structure: problem_type (word = {word_means}; direct = {direct_means});
   answer_format (multiple_choice if options are given, else short_answer); steps (number of
-  solution steps); representation (e.g. "none", "table", "number line", "bar model", "diagram
-  described in words", "graph"); context (the kind of scenario, or "none"); pattern (what is
-  given and what is asked, as a reusable template); solution_strategy.
+  solution steps); representation (e.g. {representations}); context (the kind of scenario, or
+  "none"); pattern (what is given and what is asked, as a reusable template); solution_strategy.
 - difficulty: 1-10 relative to the stated grade (1-2 below grade, 3-4 routine, 5-6 non-routine,
   7-8 above grade, 9-10 challenge).
 - answer and solution_steps: solve it and double-check."""
+
+TEXT_KINDS = {
+    "math": {
+        "thing": "math question", "noun": "math question",
+        "transcribe": " with Unicode math\n  (×, ÷, −, ², √, π, ≤, ≥) and fractions as a/b",
+        "topic_example": '"Adding fractions with unlike denominators"',
+        "label": "math", "word_means": "real-world context", "direct_means": "math stated directly",
+        "representations": '"none", "table", "number line", "bar model", "diagram\n  described in words", "graph"',
+    },
+    "english": {
+        "thing": ("English question or exercise (grammar, vocabulary, reading comprehension, spelling or "
+                  "writing mechanics)"),
+        "noun": "English question",
+        "transcribe": (", keeping the exact wording and punctuation of any sentence being examined; "
+                       "if a reading passage goes with the question, copy the passage first, then the question"),
+        "topic_example": '"Choosing between affect and effect"',
+        "label": "English", "word_means": "set in a passage, dialogue or realistic situation",
+        "direct_means": "a stand-alone word, phrase or sentence",
+        "representations": '"none", "passage", "dialogue", "table", "list of words", "sentence with a blank"',
+    },
+}
 
 
 class UploadError(Exception):
@@ -138,7 +158,8 @@ def prepare_attachment(attachment: dict | None) -> tuple[list[dict], str]:
 
 
 async def analyze_question(llm: LLMProvider, grade: str, question_text: str,
-                           attachment: dict | None) -> dict:
+                           attachment: dict | None, subject: str = "math") -> dict:
+    sub = subjects.get(subject)
     attachments, file_text = prepare_attachment(attachment)
     typed = "\n\n".join(t for t in (question_text.strip(), file_text.strip()) if t)
     if not typed and not attachments:
@@ -147,10 +168,11 @@ async def analyze_question(llm: LLMProvider, grade: str, question_text: str,
               + (f"Question (typed):\n{typed}\n\n" if typed else "")
               + ("The question is in the attached file.\n" if attachments else "")
               + "Analyze this question.")
-    a = await llm.generate_json(SYSTEM, prompt, ANALYSIS_SCHEMA, effort="medium", max_tokens=16000,
+    a = await llm.generate_json(SYSTEM.format(analyst=sub.analyst, **TEXT_KINDS[sub.key]), prompt,
+                                ANALYSIS_SCHEMA, effort="medium", max_tokens=16000,
                                 attachments=attachments or None)
     if not a["readable"]:
-        raise UploadError(a["problem"] or "No readable math question was found.")
+        raise UploadError(a["problem"] or f"No readable {sub.label.lower()} question was found.")
     if not a["concepts"]:
         raise ValueError("no concepts were identified")
     names = {c["name"].strip().lower(): c["name"] for c in a["concepts"]}
@@ -175,12 +197,13 @@ def check_seed(seed: dict) -> dict:
     return seed
 
 
-def seed_concept_map(seed: dict, grade: str, llm_info: dict) -> dict:
+def seed_concept_map(seed: dict, grade: str, llm_info: dict, subject: str = "math") -> dict:
     """Concept map for a seeded session, built from the analysis (no extra LLM call)."""
     digest = hashlib.sha1(f"{grade}|{seed['question_text']}".encode()).hexdigest()[:12]
-    cmap = normalize_concept_map(seed, seed["topic"], grade, f"seed-{digest}", llm_info)
-    in_question = {slugify(c["name"]) for c in seed["concepts"] if c["in_question"]}
-    cmap["seed"] = {"primary_concept_id": slugify(seed["primary_concept"]),
+    key = f"seed-{digest}" if subject == "math" else f"seed-{subject}-{digest}"
+    cmap = normalize_concept_map(seed, seed["topic"], grade, key, llm_info, subject)
+    in_question = {concept_id(c["name"], subject) for c in seed["concepts"] if c["in_question"]}
+    cmap["seed"] = {"primary_concept_id": concept_id(seed["primary_concept"], subject),
                     "question_concept_ids": sorted(in_question)}
     return cmap
 

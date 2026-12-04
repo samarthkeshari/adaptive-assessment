@@ -10,6 +10,7 @@ from collections import defaultdict
 from backend.llm import LLMProvider
 from backend.storage.memory import Memory
 
+from . import subjects
 from .proficiency import describe_level
 
 MASTERY_ORDER = {"gap": 0, "developing": 1, "secure": 2, "not_assessed": 3}
@@ -24,11 +25,33 @@ def _rate(items: list[dict], key) -> dict:
     return {k: {"correct": c, "total": t} for k, (c, t) in groups.items()}
 
 
-def build_progress(memory: Memory, key: str) -> dict | None:
+def practice_suggestions(sessions: list[dict], limit: int = 4) -> list[dict]:
+    """Where reinforcement would help most: for each topic, the gaps (then the weakest
+    developing concepts) left by its latest completed session."""
+    latest = {}
+    for s in sessions:                                    # oldest first, so the newest wins
+        if s["status"] == "completed" and not s["seed"]:   # own-question sessions have their own map
+            latest[(s["topic"].strip().lower(), s["grade"])] = s
+    out = []
+    for s in latest.values():
+        weak = sorted((c for c in s["assessment"]["concepts"]
+                       if c["mastery"] in ("gap", "developing") and not c["external"] and c["attempts"]),
+                      key=lambda c: (MASTERY_ORDER[c["mastery"]], c["theta"]))
+        if weak:
+            out.append({"topic": s["topic"], "grade": s["grade"], "subject": s.get("subject", "math"),
+                        "gaps": sum(c["mastery"] == "gap" for c in weak),
+                        "focus": [c["name"] for c in weak[:4]]})
+    out.sort(key=lambda x: (-x["gaps"], -len(x["focus"])))
+    return out[:limit]
+
+
+def build_progress(memory: Memory, key: str, subject: str = "math") -> dict | None:
     st = memory.students.get(key)
     if not st:
         return None
-    sessions = sorted((memory.sessions[sid] for sid in st["sessions"]), key=lambda s: s["started_at"])
+    sessions = sorted((memory.sessions[sid] for sid in st["sessions"]
+                       if memory.sessions[sid].get("subject", "math") == subject),
+                      key=lambda s: s["started_at"])
     answered = [(s, it) for s in sessions for it in s["items"] if it["response"]]
     items = [it for _, it in answered]
     completed = [s for s in sessions if s["status"] == "completed"]
@@ -36,6 +59,7 @@ def build_progress(memory: Memory, key: str) -> dict | None:
     # Ability over time: one point per completed session.
     trend = [{
         "session_id": s["id"], "date": s["finished_at"], "topic": s["topic"], "grade": s["grade"],
+        "purpose": s.get("purpose", "assess"),
         "ability": round(s["proficiency"].overall.theta, 2),
         "score": s["assessment"]["score"], "answered": s["assessment"]["answered"],
     } for s in completed]
@@ -55,9 +79,9 @@ def build_progress(memory: Memory, key: str) -> dict | None:
 
     concepts = []
     for cid, est in st["concepts"].items():
-        if not est.attempts:
-            continue
         info = st["concept_info"].get(cid, {})
+        if not est.attempts or info.get("subject", "math") != subject:
+            continue
         h = history.get(cid, [])
         concepts.append({
             "id": cid, "name": info.get("name", cid), "area": info.get("area", "Other"),
@@ -99,6 +123,8 @@ def build_progress(memory: Memory, key: str) -> dict | None:
     names = {c["id"]: c["name"] for c in concepts}
     misc = {}
     for m in st["misconceptions"]:
+        if m["concept_id"] not in names:
+            continue                                      # another subject's concept
         rec = misc.setdefault(m["misconception"], {"misconception": m["misconception"],
                                                    "concept": names.get(m["concept_id"], m["concept_id"]),
                                                    "concept_id": m["concept_id"], "count": 0,
@@ -122,6 +148,7 @@ def build_progress(memory: Memory, key: str) -> dict | None:
     latest = trend[-1]["ability"] if trend else None
     return {
         "student_name": st["name"],
+        "subject": subject,
         "generated_at": time.time(),
         "summary": {
             "sessions_completed": len(completed),
@@ -141,6 +168,7 @@ def build_progress(memory: Memory, key: str) -> dict | None:
             "last_activity": max((s["last_activity"] for s in sessions), default=None),
         },
         "ability_trend": trend,
+        "practice_suggestions": practice_suggestions(sessions),
         "topics": topic_summary,
         "areas": area_summary,
         "concepts": concepts,
@@ -188,8 +216,8 @@ SUMMARY_SCHEMA = {
 }
 
 SYSTEM = """\
-You are an experienced math coach reviewing a student's whole learning history across many
-adaptive assessment sessions. The numbers come from the assessment engine: treat them as facts
+You are an {coach} reviewing a student's whole learning history across many
+adaptive assessment and practice sessions. The numbers come from the assessment engine: treat them as facts
 and do not contradict them. Look for the big picture: growth over time, concepts that stay weak
 across sessions and topics, misconceptions that recur or have been resolved, how the student
 handles word vs direct and single vs multi-concept problems, and timing habits. Be specific,
@@ -208,11 +236,12 @@ async def write_summary(llm: LLMProvider, progress: dict) -> dict:
         + f" | topics: {', '.join(c['topics'])}"
         for c in progress["concepts"]
     )
-    trend = "\n".join(f"- {t['topic']} (grade {t['grade']}): ability {t['ability']}/10, {t['score']}/{t['answered']}"
+    trend = "\n".join(f"- {t['topic']} (grade {t['grade']}){', practice' if t.get('purpose') == 'practice' else ''}: ability {t['ability']}/10, {t['score']}/{t['answered']}"
                       for t in progress["ability_trend"]) or "(no completed sessions)"
     misc = "\n".join(f"- {m['misconception']} [{m['concept']}]: seen {m['count']}x in {m['sessions']} session(s), {m['status']}"
                      for m in progress["misconceptions"]) or "(none recorded)"
-    prompt = f"""Student: {progress['student_name']}
+    sub = subjects.get(progress["subject"])
+    prompt = f"""Student: {progress['student_name']} | Subject: {sub.label}
 Sessions completed: {s['sessions_completed']} | in progress: {s['sessions_in_progress']}
 Questions answered: {s['questions_answered']} | correct in time: {s['correct_in_time']} | minutes practiced: {s['minutes_practiced']}
 Latest ability: {s['latest_ability']} ({s['latest_level']})
@@ -233,4 +262,5 @@ Misconceptions:
 {misc}
 
 Write the holistic progress summary."""
-    return await llm.generate_json(SYSTEM, prompt, SUMMARY_SCHEMA, effort="high", max_tokens=32000)
+    return await llm.generate_json(SYSTEM.format(coach=sub.coach), prompt, SUMMARY_SCHEMA,
+                                   effort="high", max_tokens=32000)

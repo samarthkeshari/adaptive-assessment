@@ -9,6 +9,7 @@ from collections import defaultdict
 
 from backend.llm import LLMProvider
 
+from . import subjects
 from .concept_map import concept_index
 from .proficiency import ProficiencyModel, describe_level
 
@@ -133,8 +134,8 @@ def narrative_schema(concept_ids: list[str]) -> dict:
 
 
 SYSTEM = """\
-You are a supportive, insightful math teacher writing a diagnostic report after an adaptive
-test. The concept-level numbers were computed by the assessment engine: treat them as facts
+You are a {teacher} writing a diagnostic report after an adaptive
+{kind}. The concept-level numbers were computed by the assessment engine: treat them as facts
 and do not contradict them. Your job is to explain them. Be specific and evidence-based: cite
 question numbers, connect each mistake to the underlying fundamental concept and the
 misconception behind it, use the prerequisite root causes to explain WHY a gap exists, and
@@ -142,11 +143,19 @@ distinguish conceptual gaps from slips or timing issues. Write to the student an
 parent/teacher in clear, encouraging language suited to the grade. Plain text, no Markdown.
 
 concept_notes: one entry per concept listed, with a plain-language explanation of the
-fundamental idea and what the evidence showed. question_analysis: one entry per question."""
+fundamental idea and what the evidence showed. question_analysis: one entry per question.
+recommended_next_steps: concrete things to do next, prerequisites first{practice_note}."""
+
+PRACTICE_NOTE = (", and for each remaining gap say what a short, focused practice session should "
+                 "work on. This session was practice, so compare each concept with its starting "
+                 "estimate and say plainly whether the student improved")
 
 
 async def write_narrative(llm: LLMProvider, session: dict, cmap: dict, assessment: dict,
                           items: list[dict]) -> dict:
+    sub = subjects.get(session.get("subject"))
+    practice = session.get("purpose") == "practice"
+    prior = session.get("prior") or {}
     answered = [it for it in items if it.get("response")]
     lines = []
     for i, it in enumerate(answered):
@@ -159,7 +168,8 @@ async def write_narrative(llm: LLMProvider, session: dict, cmap: dict, assessmen
             f"{s['dimension']} | perspective {s['perspective']}\n"
             f"  Target: {s['primary']['name']}"
             + (f" + {', '.join(x['name'] for x in s['secondary'])}" if s["secondary"] else "") + "\n"
-            f"  Question: {item['question_text']}\n"
+            + (f"  Passage: {item['passage']}\n" if item.get("passage") else "")
+            + f"  Question: {item['question_text']}\n"
             f"  Choices: {item['choices'] or 'n/a'}\n"
             f"  Key: {item['correct_answer']} | Student: {r['answer'] or '(blank)'} -> {status}\n"
             f"  Misconception detected: {r['misconception'] or 'none'}\n"
@@ -172,7 +182,9 @@ async def write_narrative(llm: LLMProvider, session: dict, cmap: dict, assessmen
         )
     concept_lines = "\n".join(
         f"- {c['id']} | {c['name']} [{c['area']}{', cross-area' if c['external'] else ''}] | "
-        f"mastery {c['mastery']} (confidence {c['confidence']}, ability {c['theta']}/10) | "
+        f"mastery {c['mastery']} (confidence {c['confidence']}, ability {c['theta']}/10"
+        + (f", starting estimate {prior[c['id']]['theta']}/10 from earlier sessions" if c["id"] in prior else "")
+        + ") | "
         f"{c['correct']}/{c['attempts']} correct | questions {c['questions'] or 'none'} | "
         f"misconceptions: {'; '.join(c['misconceptions']) or 'none'} | "
         f"prerequisites: {', '.join(c['prerequisites']) or 'none'}"
@@ -184,7 +196,7 @@ async def write_narrative(llm: LLMProvider, session: dict, cmap: dict, assessmen
         seed_note = ("\nThis session was built from the user's own question (problems mirrored its "
                      f"structure):\n{session['seed']['question_text']}\nRelate the findings to "
                      "how the student handles problems like it.\n")
-    prompt = f"""Student: {session['student_name']} | Grade {session['grade']} | Topic: {session['topic']}{seed_note}
+    prompt = f"""Student: {session['student_name']} | Subject: {sub.label} | Grade {session['grade']} | Topic: {session['topic']}{' | PRACTICE SESSION' if practice else ''}{seed_note}
 Overall ability estimate: {assessment['overall_theta']}/10 ({assessment['estimated_level']})
 Difficulty path: {' -> '.join(map(str, assessment['difficulty_path']))}
 Accuracy by problem dimension: {assessment['accuracy_by_dimension']}
@@ -201,4 +213,6 @@ Item-by-item evidence:
 
 Write the diagnostic report."""
     ids = [c["id"] for c in assessment["concepts"]]
-    return await llm.generate_json(SYSTEM, prompt, narrative_schema(ids), effort="high", max_tokens=64000)
+    system = SYSTEM.format(teacher=sub.teacher, kind="practice session" if practice else "test",
+                           practice_note=PRACTICE_NOTE if practice else "")
+    return await llm.generate_json(system, prompt, narrative_schema(ids), effort="high", max_tokens=64000)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the Adaptive Math Assessment Agent locally.
+# Start the Adaptive Test (math and English) locally.
 #
 #   ./start.sh            auto: gateway if a token helper is configured, otherwise direct API
 #   ./start.sh direct     Claude via the Anthropic API with ANTHROPIC_API_KEY

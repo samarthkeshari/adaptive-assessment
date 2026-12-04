@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Adaptive Math Assessment</title>
+  <title>Adaptive Math &amp; English</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <h1 class="brand" id="home-link">∑ Adaptive Math Assessment</h1>
+    <h1 class="brand" id="home-link">∑ Adaptive Math &amp; English</h1>
     <nav class="nav">
       <button class="linkbtn hidden" id="nav-dashboard"></button>
     </nav>
@@ -54,9 +54,27 @@
         <ul id="in-progress" class="history"></ul>
       </div>
 
+      <div class="card hidden" id="practice-card">
+        <h2 class="mt0">Recommended practice</h2>
+        <p class="muted small">Based on your latest results, these topics have gaps worth reinforcing.
+          Practice sessions go after the weak concepts first, with a short lesson in every explanation.</p>
+        <ul id="practice-suggestions" class="history"></ul>
+      </div>
+
       <div class="grid-2">
         <form id="new-session-form" class="card">
           <h2>Start a new session</h2>
+          <div class="subject-switch" role="radiogroup" aria-label="Subject" id="subject-switch">
+            <label class="subject-tab"><input type="radio" name="subject" value="math" checked /><span>∑ Math</span></label>
+            <label class="subject-tab"><input type="radio" name="subject" value="english" /><span>Aa English</span></label>
+          </div>
+          <label>Session type
+            <select id="purpose">
+              <option value="assess" selected>Assessment: find my level</option>
+              <option value="practice">Practice: strengthen my weak spots</option>
+            </select>
+          </label>
+          <p class="muted small" id="purpose-note"></p>
           <label>Grade
             <select id="grade" required>
               <option value="K">Kindergarten</option>
@@ -71,7 +89,7 @@
             <label class="check"><input type="radio" name="source" value="seed" /> my own question</label>
           </div>
           <div id="topic-fields">
-            <label>Math topic
+            <label><span id="topic-label">Math topic</span>
               <select id="topic-select" required></select>
             </label>
             <label class="check"><input type="checkbox" id="all-grades" /> Show topics for all grades</label>
@@ -139,6 +157,7 @@
           </label>
           <p class="muted small" id="session-plan"></p>
           <button type="submit" class="btn primary">Start session</button>
+          <p class="muted small" id="grade-note"></p>
           <p class="muted small">The agent maps the topic's fundamental concepts, then picks each
             problem to learn the most about what the student knows. It probes gaps, checks
             prerequisites, and stretches strengths. Problems are timed (AI-chosen or a fixed time)
@@ -191,6 +210,7 @@
         </div>
 
         <div id="q-body">
+        <blockquote class="passage hidden" id="q-passage"></blockquote>
         <p class="q-text" id="q-text"></p>
         <div class="retry-box hidden" id="retry-box" role="status" aria-live="polite"></div>
 
@@ -227,7 +247,7 @@
           <p id="fb-session" class="small muted hidden"></p>
           <h3>Solution</h3>
           <ol id="fb-steps" class="steps"></ol>
-          <div class="visual-box">
+          <div class="visual-box" id="fb-visual-box">
             <button type="button" class="btn" id="fb-visual-btn">🖼 Explain with a picture</button>
             <div id="fb-visual"></div>
           </div>
@@ -259,6 +279,7 @@
             <div id="r-seed"></div>
           </div>
           <div class="actions">
+            <button class="btn primary hidden" id="r-practice">Practice my weak spots</button>
             <button class="btn danger" id="r-delete">Delete session</button>
             <button class="btn" id="r-back">Back to dashboard</button>
           </div>
@@ -338,9 +359,24 @@
             <h2 id="pg-title" class="mt0"></h2>
             <p class="muted" id="pg-sub"></p>
           </div>
-          <button class="btn" id="pg-back">Back to dashboard</button>
+          <div class="actions">
+            <label class="inline-label">Subject
+              <select id="pg-subject">
+                <option value="math">Math</option>
+                <option value="english">English</option>
+              </select>
+            </label>
+            <button class="btn" id="pg-back">Back to dashboard</button>
+          </div>
         </div>
         <div class="stats" id="pg-stats"></div>
+      </div>
+
+      <div class="card hidden" id="pg-practice-card">
+        <h2 class="mt0">Reinforce next</h2>
+        <p class="muted small">Topics where the latest session left gaps. A practice session works on
+          the weak concepts first, then rechecks how they've grown.</p>
+        <ul id="pg-practice" class="history"></ul>
       </div>
 
       <div class="card">

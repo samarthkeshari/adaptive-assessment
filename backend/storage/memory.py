@@ -1,7 +1,7 @@
 """Student performance memory, persisted locally as append-only JSONL, one folder per student.
 
 data/
-  concept_maps.jsonl                 cached concept maps, one per (topic, grade), shared
+  concept_maps.jsonl                 cached concept maps, one per (subject, topic, grade), shared
   custom_topics.jsonl                topics students added beyond the predefined list, shared
   students/<student>/
     student.json                     display name + created date
@@ -155,11 +155,19 @@ class Memory:
             self.maps_file.append(cmap)
             self.concept_maps[cmap["key"]] = cmap
 
-    async def add_custom_topic(self, topic: str, grade: str, student_name: str) -> None:
+    def custom_topic_names(self, subject: str = "math") -> list[str]:
+        # Topics saved before subjects existed have no "subject": they are math.
+        return sorted({t["topic"] for t in self.custom_topics if t.get("subject", "math") == subject},
+                      key=str.lower)
+
+    async def add_custom_topic(self, topic: str, grade: str, student_name: str,
+                               subject: str = "math") -> None:
         """Remember a new topic so it is offered in the topic picker from now on."""
-        if any(t["topic"].lower() == topic.lower() for t in self.custom_topics):
+        if any(t["topic"].lower() == topic.lower() and t.get("subject", "math") == subject
+               for t in self.custom_topics):
             return
-        record = {"topic": topic, "grade": grade, "added_by": student_name, "added_at": time.time()}
+        record = {"topic": topic, "grade": grade, "subject": subject, "added_by": student_name,
+                  "added_at": time.time()}
         async with self.write_lock:
             self.topics_file.append(record)
             self.custom_topics.append(record)
@@ -172,10 +180,11 @@ class Memory:
         async with self.write_lock:
             self._file(key, "progress_reports").append(report)
 
-    def latest_progress_report(self, key: str) -> dict | None:
+    def latest_progress_report(self, key: str, subject: str = "math") -> dict | None:
         if not (self.students_dir / key / "progress_reports.jsonl").exists():
             return None
-        reports = self._file(key, "progress_reports").read()
+        reports = [r for r in self._file(key, "progress_reports").read()
+                   if r.get("subject", "math") == subject]   # older reports have no subject: math
         return reports[-1] if reports else None
 
     # ------------------------------------------------------------------ replay
@@ -194,6 +203,7 @@ class Memory:
             self.sessions[e["session_id"]] = {
                 "id": e["session_id"], "student_key": e["student_key"],
                 "student_name": e["student_name"], "topic": e["topic"], "grade": e["grade"],
+                "subject": e.get("subject", "math"), "purpose": e.get("purpose", "assess"),
                 "num_questions": e["num_questions"], "concept_map_key": e["concept_map_key"],
                 "time_limit_minutes": e.get("time_limit_minutes"),
                 "reattempts": e.get("reattempts", 0),
@@ -247,7 +257,8 @@ class Memory:
                 est = st["concepts"][cid] = ConceptEstimate(theta=DEFAULT_THETA)
             est.update(it["spec"]["difficulty"], r["outcome"], w)
             info = st["concept_info"].setdefault(cid, {"name": names[cid]["name"],
-                                                      "area": names[cid]["area"], "topics": []})
+                                                      "area": names[cid]["area"], "topics": [],
+                                                      "subject": s["subject"]})
             if s["topic"] not in info["topics"]:
                 info["topics"].append(s["topic"])
             info["last_seen"] = ts

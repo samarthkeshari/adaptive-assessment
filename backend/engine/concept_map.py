@@ -9,6 +9,8 @@ import time
 
 from backend.llm import LLMProvider
 
+from . import subjects
+
 CONCEPT_MAP_SCHEMA = {
     "type": "object",
     "properties": {
@@ -46,7 +48,7 @@ CONCEPT_MAP_SCHEMA = {
 }
 
 SYSTEM = """\
-You are a K-12 mathematics curriculum expert. You decompose a topic into the fundamental
+You are a {expert}. You decompose a topic into the fundamental
 concepts a student must understand, the way a diagnostic assessment designer would.
 Plain text only."""
 
@@ -55,34 +57,44 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "concept"
 
 
-def map_key(topic: str, grade: str) -> str:
-    return f"{slugify(topic)}|grade-{slugify(grade)}"
+def map_key(topic: str, grade: str, subject: str = "math") -> str:
+    """Cache key. Math keys are unchanged from before subjects existed."""
+    key = f"{slugify(topic)}|grade-{slugify(grade)}"
+    return key if subject == "math" else f"{subject}|{key}"
 
 
-async def build_concept_map(llm: LLMProvider, topic: str, grade: str) -> dict:
+async def build_concept_map(llm: LLMProvider, topic: str, grade: str, subject: str = "math") -> dict:
+    sub = subjects.get(subject)
     prompt = f"""Topic: {topic}
 Student grade: {grade}
 
 1. concepts: list 6-10 fundamental concepts that make up this topic for a grade {grade}
    student, ordered from most foundational to most advanced. Each must be a distinct,
-   testable idea (not a vague theme). "area" is its strand, e.g. "Number & Operations",
-   "Algebra", "Geometry", "Measurement", "Statistics & Probability", "Ratios & Proportions".
+   testable idea (not a vague theme). "area" is its strand, e.g. {sub.areas_examples}.
    "prerequisites" lists the EXACT names of other concepts in this list that must be
    understood first (empty for the most basic ones). Include 1-2 grade-appropriate
    foundational concepts from earlier grades if the topic depends on them.
-2. connected_areas: 3-5 concepts from DIFFERENT strands of math that naturally combine
-   with this topic in multi-concept problems (e.g. fractions + area of rectangles), with
+2. connected_areas: 3-5 concepts from DIFFERENT strands of {sub.label.lower()} that naturally combine
+   with this topic in multi-concept problems (e.g. {sub.connected_examples}), with
    the connection explained."""
-    raw = await llm.generate_json(SYSTEM, prompt, CONCEPT_MAP_SCHEMA, effort="medium", max_tokens=16000)
-    return normalize_concept_map(raw, topic, grade, map_key(topic, grade), llm.describe())
+    raw = await llm.generate_json(SYSTEM.format(expert=sub.curriculum_expert), prompt, CONCEPT_MAP_SCHEMA, effort="medium", max_tokens=16000)
+    return normalize_concept_map(raw, topic, grade, map_key(topic, grade, subject), llm.describe(),
+                                 subject)
 
 
-def normalize_concept_map(raw: dict, topic: str, grade: str, key: str, llm_info: dict) -> dict:
+def concept_id(name: str, subject: str = "math") -> str:
+    """Stable concept id. Non-math ids are namespaced so a student's long-term memory never
+    mixes concepts of different subjects."""
+    return subjects.get(subject).id_prefix + slugify(name)
+
+
+def normalize_concept_map(raw: dict, topic: str, grade: str, key: str, llm_info: dict,
+                          subject: str = "math") -> dict:
     """Turn LLM output ({topic_summary, concepts, connected_areas}) into a concept map with
     stable slug ids, resolved prerequisites, and cross-area concepts marked external."""
     concepts, by_name = [], {}
     for c in raw["concepts"]:
-        cid = slugify(c["name"])
+        cid = concept_id(c["name"], subject)
         if cid in by_name.values():
             continue
         by_name[c["name"].strip().lower()] = cid
@@ -98,7 +110,7 @@ def normalize_concept_map(raw: dict, topic: str, grade: str, key: str, llm_info:
 
     seen = {c["id"] for c in concepts}
     for a in raw["connected_areas"]:
-        cid = slugify(a["name"])
+        cid = concept_id(a["name"], subject)
         if cid in seen:
             continue
         seen.add(cid)
@@ -108,6 +120,7 @@ def normalize_concept_map(raw: dict, topic: str, grade: str, key: str, llm_info:
 
     return {
         "key": key,
+        "subject": subject,
         "topic": topic,
         "grade": grade,
         "summary": raw["topic_summary"],

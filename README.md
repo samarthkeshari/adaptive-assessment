@@ -1,4 +1,4 @@
-# Adaptive Math Assessment Agent
+# Adaptive Test: Math & English Assessment Agent
 
 An agent that works out a student's math proficiency **concept by concept**. It doesn't
 pick random questions: every problem is chosen to learn the most about what the student
@@ -28,6 +28,31 @@ The LLM writes the problems, diagnoses wrong answers, builds the concept map, an
 the report's explanations. The decisions (which concept to test next, at what difficulty,
 and how mastery is scored) are deterministic Python, so they are explainable and the
 same whichever model is plugged in.
+
+## English language improvement
+
+Besides math, every student can be assessed and coached in **English**. Pick the subject at
+the top of *Start a new session*. The same adaptive engine runs for both: concept map →
+adaptive selection → grading and diagnosis → proficiency memory → report. English has its
+own topics, prompts and item styles (`backend/engine/subjects.py`, `topics.py`).
+
+- **Topics** (grade = reading/language level, K–12): Phonics & Early Reading, Grammar & Usage,
+  Vocabulary, Reading Comprehension, Writing & Mechanics, plus any topic you type.
+- **Items**: multiple choice (distractors built from common errors) and short answers (a word,
+  phrase or one corrected sentence). Reading items come with a short original passage.
+  Perspectives include recognize, produce, error analysis, rewrite, tell-apart and inference.
+  "My own question" works too (paste an exercise).
+- **Grading**: English answers are matched strictly (capitalization, spelling and punctuation
+  can be the point). Near misses are judged by the LLM, which accepts another wording only if
+  it fully does what the question asks.
+- **Assess, then improve**: a *Session type* of **Assessment** finds the level and the gaps.
+  **Practice** then reinforces them: it starts from remembered ability, works on gap and
+  developing concepts first (prerequisites before dependents), keeps problems just within
+  reach, easier after a miss, and every solution is a short lesson. The dashboard and the
+  report offer *Practice my weak spots* / *Recommended practice* after each assessment, and
+  the progress report tracks growth (practice sessions are marked on the chart).
+- Subjects keep separate memory, concept maps, topics, progress reports and coach summaries.
+  Picture explanations are math-only. Free writing isn't graded, and there's no audio.
 
 ## Documentation
 
@@ -70,7 +95,7 @@ rm -rf .venv                     # remove it; the next start recreates it
 ### Option A: direct Anthropic API
 
 ```bash
-cd adaptive-math-assessment
+cd adaptive-assessment
 export ANTHROPIC_API_KEY=sk-ant-...
 ./start.sh direct
 ```
@@ -81,7 +106,7 @@ shell can never receive your API key.
 ### Option B: company AI gateway
 
 ```bash
-cd adaptive-math-assessment
+cd adaptive-assessment
 export GATEWAY_BASE_URL=https://your-ai-gateway.example.com
 export GATEWAY_TOKEN_HELPER="~/.claude/your-token-helper --quiet"
 ./start.sh gateway
@@ -360,14 +385,16 @@ running.
 
 | Method & path | Purpose |
 |---|---|
-| `GET /api/topics?grade=5` | predefined topics for a grade (all grades if omitted) plus custom topics |
+| `GET /api/subjects` | the subjects (math, english) with their UI wording |
+| `GET /api/topics?subject=english&grade=5` | predefined topics for a subject and grade (all grades if omitted) plus custom topics |
+| `GET /api/students/{name}/practice-suggestions` | topics with gaps worth reinforcing, all subjects |
 | `GET /api/students` | saved students with completed / in-progress counts |
 | `GET /api/students/{name}/tests` | a student's sessions (in progress and completed) |
 | `GET /api/students/{name}/questions` | every answered question with answers, solutions and explanations, grouped by session |
-| `GET /api/students/{name}/progress` | the full progress report (plus the latest saved coach summary) |
+| `GET /api/students/{name}/progress?subject=` | the full progress report for a subject (plus the latest saved coach summary) |
 | `POST /api/students/{name}/progress/summary` | generate and save a new coach summary |
 | `POST /api/questions/analyze` | read a question `{grade, question_text, attachment: {name, media_type, data(base64)}}` and return its transcription, concepts, structure and difficulty |
-| `POST /api/tests` | start a session `{student_name, topic, grade, num_questions, time_limit_minutes, reattempts, timer_mode, seconds_per_question}` (`time_limit_minutes: null` = no limit; `reattempts` 0–3; `timer_mode` `auto` / `fixed` (needs `seconds_per_question` 30–600) / `off` (no session limit allowed)) |
+| `POST /api/tests` | start a session `{student_name, subject (math/english), purpose (assess/practice), topic, grade, num_questions, time_limit_minutes, reattempts, timer_mode, seconds_per_question}` (`time_limit_minutes: null` = no limit; `reattempts` 0–3; `timer_mode` `auto` / `fixed` (needs `seconds_per_question` 30–600) / `off` (no session limit allowed)) |
 | `POST /api/tests/{id}/next` | the open question (resumes its timer) or the next adaptive one |
 | `POST /api/tests/{id}/answer` | submit `{idx, answer}`. Returns `{retry: true, attempts_left, note, hint, question}` while tries remain, else the full feedback plus what the agent learned |
 | `POST /api/tests/{id}/pause` | pause the open question's timer |
@@ -396,7 +423,8 @@ backend/                      Python package: run with `uvicorn backend.main:app
     progress.py               overall progress report and coach summary
     visualizer.py             pictorial explanations (LLM-drawn SVG, sanitized)
     question_analyzer.py      reads a user's question (text, image, PDF) for "my own question" sessions
-    topics.py                 predefined K–12 topic list by strand and grade range
+    topics.py                 predefined K–12 topic lists (math, English) by strand and grade range
+    subjects.py               per-subject prompts, perspectives and behavior (math, English)
   llm/                        provider interface, Anthropic adapter, OpenAI-compatible adapter
   storage/memory.py           per-student JSONL storage and performance memory
   tests/test_offline.py       offline test suite (stub LLM)

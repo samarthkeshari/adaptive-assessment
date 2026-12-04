@@ -14,7 +14,8 @@ from collections import defaultdict
 from backend.llm import LLMError, LLMProvider
 from backend.storage.memory import Memory, session_time_left, session_time_used, student_key, time_used
 
-from . import assessment, grader, item_writer, progress, question_analyzer, selector, topics, visualizer
+from . import (assessment, grader, item_writer, progress, question_analyzer, selector, subjects,
+               topics, visualizer)
 from .concept_map import build_concept_map, map_key
 from .proficiency import outcome_value, response_weights
 
@@ -48,22 +49,36 @@ class AssessmentAgent:
         return s
 
     # ------------------------------------------------------------------ start
-    async def analyze_question(self, grade: str, question_text: str, attachment: dict | None) -> dict:
+    @staticmethod
+    def _subject(key: str) -> subjects.Subject:
+        try:
+            return subjects.get(key)
+        except ValueError as e:
+            raise AgentError(str(e), 422) from e
+
+    async def analyze_question(self, grade: str, question_text: str, attachment: dict | None,
+                               subject: str = "math") -> dict:
         """Read a user-supplied question (typed or uploaded) for a seeded session."""
+        self._subject(subject)
         try:
             return await self._llm_call(
-                question_analyzer.analyze_question(self.llm, grade, question_text, attachment))
+                question_analyzer.analyze_question(self.llm, grade, question_text, attachment, subject))
         except question_analyzer.UploadError as e:
             raise AgentError(str(e), 422) from e
 
     async def start(self, student_name: str, topic: str, grade: str, num_questions: int,
                     time_limit_minutes: int | None = None, reattempts: int = 0,
                     timer_mode: str = "auto", seconds_per_question: int | None = None,
-                    seed: dict | None = None) -> str:
-        """timer_mode: "auto" (AI picks each question's time), "fixed" (seconds_per_question
+                    seed: dict | None = None, subject: str = "math", purpose: str = "assess") -> str:
+        """subject: "math" or "english". purpose: "assess" (find the student's level) or
+        "practice" (reinforce the weak concepts the student's memory holds for this topic).
+        timer_mode: "auto" (AI picks each question's time), "fixed" (seconds_per_question
         for every question) or "off" (untimed: no per-question limit, no session limit).
         seed: a confirmed analysis of the user's own question; the session then tests its
         concepts with problems of the same structure (topic is taken from the analysis)."""
+        self._subject(subject)
+        if purpose not in ("assess", "practice"):
+            raise AgentError("purpose must be 'assess' or 'practice'", 422)
         if timer_mode == "off":
             time_limit_minutes = None
         if timer_mode != "fixed":
@@ -74,27 +89,27 @@ class AssessmentAgent:
                 question_analyzer.check_seed(seed)
             except ValueError as e:
                 raise AgentError(str(e), 422) from e
-            cmap = question_analyzer.seed_concept_map(seed, grade, self.llm.describe())
+            cmap = question_analyzer.seed_concept_map(seed, grade, self.llm.describe(), subject)
             key, topic = cmap["key"], seed["topic"]
             if key not in self.memory.concept_maps:
                 await self.memory.save_concept_map(cmap)
             seed_info = question_analyzer.seed_summary(seed, cmap)
         else:
-            key = map_key(topic, grade)
+            key = map_key(topic, grade, subject)
             async with self._locks[f"map:{key}"]:
                 cmap = self.memory.concept_maps.get(key)
                 if cmap is None:
-                    cmap = await self._llm_call(build_concept_map(self.llm, topic, grade))
+                    cmap = await self._llm_call(build_concept_map(self.llm, topic, grade, subject))
                     await self.memory.save_concept_map(cmap)
-            if not topics.is_predefined(topic):
-                await self.memory.add_custom_topic(topic, grade, student_name)
+            if not topics.is_predefined(topic, subject):
+                await self.memory.add_custom_topic(topic, grade, student_name, subject)
         skey = student_key(student_name)
         prior, prior_overall = self.memory.priors_for(skey, cmap)
         session_id = uuid.uuid4().hex[:12]
         await self.memory.record({
             "type": "session_started", "session_id": session_id, "student_key": skey,
             "student_name": student_name, "topic": topic, "grade": grade,
-            "num_questions": num_questions, "time_limit_minutes": time_limit_minutes,
+            "subject": subject, "purpose": purpose, "num_questions": num_questions, "time_limit_minutes": time_limit_minutes,
             "reattempts": reattempts, "timer_mode": timer_mode,
             "seconds_per_question": seconds_per_question,
             "concept_map_key": key, "llm": self.llm.describe(),
@@ -122,12 +137,14 @@ class AssessmentAgent:
 
             cmap = self.memory.concept_maps[s["concept_map_key"]]
             remembered = self.memory.remembered_misconceptions(s["student_key"])
-            spec = selector.select_next(cmap, s["proficiency"], items, remembered, s["seed"])
+            spec = selector.select_next(cmap, s["proficiency"], items, remembered, s["seed"],
+                                        s["subject"], s["purpose"])
             pid = spec["primary"]["id"]
             known = list(dict.fromkeys(
                 list(s["proficiency"].get(pid).misconceptions) + remembered.get(pid, [])))
             item = await self._llm_call(
-                item_writer.write_item(self.llm, s["topic"], s["grade"], spec, items, known, s["seed"]))
+                item_writer.write_item(self.llm, s["topic"], s["grade"], spec, items, known, s["seed"],
+                                       s["subject"], s["purpose"]))
             # Session timing choice overrides the AI's suggested limit (kept for reference).
             item["suggested_time_limit_seconds"] = item["time_limit_seconds"]
             if s["timer_mode"] == "fixed":
@@ -149,6 +166,7 @@ class AssessmentAgent:
             remaining = min(remaining, session_left)  # the session clock caps every question
         return {
             "idx": idx, "number": idx + 1, "total": s["num_questions"],
+            "subject": s["subject"], "purpose": s["purpose"], "passage": item.get("passage", ""),
             "difficulty": spec["difficulty"], "question_type": spec["question_type"],
             "dimension": spec["dimension"], "perspective": spec["perspective"],
             "focus": spec["primary"]["name"],
@@ -184,7 +202,7 @@ class AssessmentAgent:
             timed_out = limit is not None and elapsed > limit + TIMER_GRACE_SECONDS
             time_taken = min(elapsed, float(limit)) if timed_out else elapsed
 
-            verdict = await self._llm_call(grader.grade(self.llm, spec, item, answer))
+            verdict = await self._llm_call(grader.grade(self.llm, spec, item, answer, s["subject"]))
             attempt_no = len(it["attempts"]) + 1
             attempt = {"answer": answer, "is_correct": verdict["is_correct"],
                        "misconception": verdict["misconception"],
@@ -269,6 +287,8 @@ class AssessmentAgent:
             s = self.session(session_id)
             if not (0 <= idx < len(s["items"])):
                 raise AgentError("Question not found", 404)
+            if not subjects.get(s["subject"]).visual_explanations:
+                raise AgentError("Picture explanations aren't available for this subject.", 400)
             it = s["items"][idx]
             if it["response"] is None:
                 raise AgentError("Answer the question first; the picture shows the solution.", 409)
@@ -336,7 +356,8 @@ class AssessmentAgent:
         """The consolidated, self-contained line written to tests.jsonl."""
         return {
             "test_id": s["id"], "student_key": s["student_key"], "student_name": s["student_name"],
-            "topic": s["topic"], "grade": s["grade"], "llm": s["llm"],
+            "topic": s["topic"], "grade": s["grade"], "subject": s["subject"],
+            "purpose": s["purpose"], "llm": s["llm"],
             "started_at": s["started_at"], "finished_at": s["finished_at"],
             "num_questions": s["num_questions"], "time_limit_minutes": s["time_limit_minutes"],
             "reattempts": s["reattempts"], "timer_mode": s["timer_mode"],
@@ -365,6 +386,7 @@ class AssessmentAgent:
              "dimension": it["spec"]["dimension"], "perspective": it["spec"]["perspective"],
              "focus": it["spec"]["primary"]["name"],
              "also": [c["name"] for c in it["spec"]["secondary"]],
+             "passage": it["item"].get("passage", ""),
              "question_text": it["item"]["question_text"], "choices": it["item"]["choices"],
              "correct_answer": it["item"]["correct_answer"],
              "solution_steps": it["item"]["solution_steps"], "concepts": it["item"]["concepts"],
@@ -384,7 +406,7 @@ class AssessmentAgent:
             if questions:
                 sessions.append({
                     "test_id": s["id"], "topic": s["topic"], "grade": s["grade"],
-                    "status": s["status"], "started_at": s["started_at"],
+                    "subject": s["subject"], "purpose": s["purpose"], "status": s["status"], "started_at": s["started_at"],
                     "finished_at": s["finished_at"], "num_questions": s["num_questions"],
                     "seed_question": (s["seed"] or {}).get("question_text"),
                     "questions": questions,
@@ -395,7 +417,7 @@ class AssessmentAgent:
     def detail(self, s: dict) -> dict:
         return {
             "test_id": s["id"], "student_name": s["student_name"], "topic": s["topic"],
-            "grade": s["grade"], "status": s["status"], "started_at": s["started_at"],
+            "grade": s["grade"], "subject": s["subject"], "purpose": s["purpose"], "status": s["status"], "started_at": s["started_at"],
             "finished_at": s["finished_at"], "num_questions": s["num_questions"], "llm": s["llm"],
             "time_limit_minutes": s["time_limit_minutes"], "session_time_used": round(session_time_used(s)),
             "reattempts": s["reattempts"], "timer_mode": s["timer_mode"],
@@ -406,7 +428,8 @@ class AssessmentAgent:
 
     def history(self, name: str) -> list[dict]:
         return [
-            {"id": s["id"], "topic": s["topic"], "grade": s["grade"], "status": s["status"],
+            {"id": s["id"], "topic": s["topic"], "grade": s["grade"], "subject": s["subject"],
+             "purpose": s["purpose"], "status": s["status"],
              "started_at": s["started_at"], "last_activity": s["last_activity"],
              "finished_at": s["finished_at"], "num_questions": s["num_questions"],
              "time_limit_minutes": s["time_limit_minutes"], "timer_mode": s["timer_mode"],
@@ -421,24 +444,35 @@ class AssessmentAgent:
         ]
 
     # ------------------------------------------------------------------ progress
-    def progress(self, name: str) -> dict:
+    def progress(self, name: str, subject: str = "math") -> dict:
+        self._subject(subject)
         key = student_key(name)
-        report = progress.build_progress(self.memory, key)
+        report = progress.build_progress(self.memory, key, subject)
         if report is None:
             raise AgentError("No sessions saved for this student yet", 404)
-        saved = self.memory.latest_progress_report(key)
+        saved = self.memory.latest_progress_report(key, subject)
         report["coach_summary"] = saved
         report["coach_summary_stale"] = bool(saved) and saved["evidence_count"] != report["evidence_count"]
         return report
 
-    async def write_progress_summary(self, name: str) -> dict:
+    def practice_suggestions(self, name: str) -> list[dict]:
+        """Where reinforcement would help most, across subjects (weakest topics first)."""
         key = student_key(name)
-        async with self._locks[f"progress:{key}"]:
-            report = self.progress(name)
+        out = []
+        for subject in subjects.SUBJECTS:
+            report = progress.build_progress(self.memory, key, subject)
+            if report:
+                out.extend(report["practice_suggestions"])
+        return sorted(out, key=lambda x: (-x["gaps"], -len(x["focus"])))[:6]
+
+    async def write_progress_summary(self, name: str, subject: str = "math") -> dict:
+        key = student_key(name)
+        async with self._locks[f"progress:{key}:{subject}"]:
+            report = self.progress(name, subject)
             if not report["evidence_count"]:
                 raise AgentError("Answer some questions first", 400)
             summary = await self._llm_call(progress.write_summary(self.llm, report))
-            saved = {"generated_at": time.time(), "evidence_count": report["evidence_count"],
+            saved = {"generated_at": time.time(), "subject": subject, "evidence_count": report["evidence_count"],
                      "llm": self.llm.describe(), "summary": summary}
             await self.memory.save_progress_report(key, saved)
             report["coach_summary"], report["coach_summary_stale"] = saved, False

@@ -1,4 +1,4 @@
-// Adaptive Math Assessment - student-facing client
+// Adaptive Math & English - student-facing client
 const $ = (id) => document.getElementById(id);
 const SVG_NS = "http://www.w3.org/2000/svg";
 const LETTERS = ["A", "B", "C", "D", "E", "F"];
@@ -6,12 +6,19 @@ const PERSPECTIVE_LABELS = {
   procedural: "Procedural", conceptual: "Conceptual", application: "Application",
   reverse: "Work backwards", error_analysis: "Error analysis", estimation: "Estimation",
   representation: "Representation", pattern: "Patterns",
+  recognize: "Recognize", produce: "Produce", transform: "Rewrite", contrast: "Tell apart", inference: "Inference",
 };
+const perspectiveLabel = (p) => PERSPECTIVE_LABELS[p] || p;
 const DIMENSION_LABELS = { direct_concept: "Single concept", multi_concept: "Multi-concept" };
-const TYPE_LABELS = { word: "Word problems", direct: "Direct problems" };
 const MODE_LABELS = {
-  mirror: "Like your question", explore: "Explore", probe: "Probe gap", root_cause: "Root cause", confirm: "Confirm", stretch: "Stretch",
+  mirror: "Like your question", explore: "Explore", probe: "Probe gap", root_cause: "Root cause", confirm: "Confirm",
+  stretch: "Stretch", reinforce: "Reinforce",
 };
+// Per-subject wording, loaded from /api/subjects (label, type labels, hints, picture support).
+let SUBJECTS = {};
+const subjectInfo = (key) => SUBJECTS[key || "math"] || SUBJECTS.math || { label: "Math", type_labels: {}, type_names: {} };
+const typeLabels = (key) => subjectInfo(key).type_labels;
+const typeName = (key, type) => subjectInfo(key).type_names[type] || type;
 const MASTERY = {
   secure: ["good", "Secure"], developing: ["warn", "Developing"], gap: ["bad", "Gap"],
   not_assessed: ["neutral", "Not assessed"],
@@ -26,6 +33,7 @@ const GRADE_LEVEL = 5;      // difficulty scale: 5 = on-grade, non-routine
 
 const NEW_TOPIC = "__new__";
 const state = {
+  subject: localStorage.getItem("subject") || "math",
   student: null, testId: null, question: null, timerHandle: null, deadline: null,
   sessionDeadline: null, sessionLimit: null, submitting: false,
 };
@@ -169,7 +177,8 @@ async function openStudent(name) {
   $("nav-dashboard").classList.remove("hidden");
   $("dash-name").textContent = name;
   show("student");
-  loadTopics();
+  applySubject();
+  loadPracticeSuggestions();
   try {
     const { tests } = await api(`/api/students/${enc(name)}/tests`);
     const open = tests.filter((t) => t.status === "in_progress");
@@ -177,13 +186,15 @@ async function openStudent(name) {
     $("dash-sub").textContent = tests.length
       ? `${done.length} completed · ${open.length} in progress`
       : "New student. Start a first session below.";
+    state.answered = { math: 0, english: 0 };
+    tests.forEach((t) => { state.answered[t.subject] = (state.answered[t.subject] || 0) + t.answered; });
     $("progress-btn").disabled = !tests.some((t) => t.answered > 0);
     $("questions-btn").disabled = !tests.some((t) => t.answered > 0);
 
     $("continue-card").classList.toggle("hidden", !open.length);
     $("in-progress").replaceChildren(...open.map((t) => el("li", { onclick: () => resumeTest(t.id) },
       el("div", {},
-        el("div", { class: "h-topic" }, t.topic),
+        el("div", { class: "h-topic" }, t.topic, " ", ...sessionBadges(t)),
         el("div", { class: "small muted" },
           `Grade ${t.grade} · started ${fmtDate(t.started_at)} · last active ${fmtDate(t.last_activity)}`
           + (t.time_limit_minutes ? ` · ${fmtTime(t.session_time_left)} of ${t.time_limit_minutes} min left` : "")
@@ -204,7 +215,7 @@ async function openStudent(name) {
       const pct = Math.round((100 * t.score) / Math.max(1, t.answered));
       return el("li", { onclick: () => openReport(t.id) },
         el("div", {},
-          el("div", { class: "h-topic" }, t.topic),
+          el("div", { class: "h-topic" }, t.topic, " ", ...sessionBadges(t)),
           el("div", { class: "small muted" }, `Grade ${t.grade} · ${fmtDate(t.finished_at)} · ability ${t.overall_theta}/10`
             + (t.time_limit_minutes ? ` · ${t.time_limit_minutes}-min session` : "")
             + (t.from_question ? " · from your question" : ""))),
@@ -215,6 +226,43 @@ async function openStudent(name) {
   } catch (e) {
     showError(e.message);
   }
+}
+
+// Subject and practice badges shown next to a session's topic.
+function sessionBadges(t) {
+  return [
+    el("span", { class: "badge subject" }, subjectInfo(t.subject).label),
+    t.purpose === "practice" ? el("span", { class: "badge good" }, "Practice") : null,
+  ].filter(Boolean);
+}
+
+// Topics whose latest results show gaps, with a one-click practice session.
+async function loadPracticeSuggestions() {
+  const card = $("practice-card");
+  card.classList.add("hidden");
+  try {
+    const { suggestions } = await api(`/api/students/${enc(state.student)}/practice-suggestions`);
+    renderPracticeList($("practice-suggestions"), suggestions);
+    card.classList.toggle("hidden", !suggestions.length);
+  } catch (_) { /* optional */ }
+}
+
+function renderPracticeList(list, suggestions) {
+  list.replaceChildren(...suggestions.map((g) => el("li", { onclick: () => startPractice(g) },
+    el("div", {},
+      el("div", { class: "h-topic" }, g.topic, " ", el("span", { class: "badge subject" }, subjectInfo(g.subject).label)),
+      el("div", { class: "small muted" }, `Grade ${g.grade} · work on: ${g.focus.join(", ")}`)),
+    el("span", { class: "actions" },
+      el("span", { class: `badge ${g.gaps ? "bad" : "warn"}` }, g.gaps ? `${g.gaps} gap${g.gaps > 1 ? "s" : ""}` : "developing"),
+      el("button", { class: "btn small-btn primary", type: "button" }, "Practice")))));
+}
+
+// A relaxed, untimed practice session on one topic: weak concepts first, one re-attempt.
+function startPractice(g) {
+  return launchSession({
+    student_name: state.student, subject: g.subject, purpose: "practice", grade: g.grade, topic: g.topic,
+    seed: null, num_questions: 8, time_limit_minutes: null, reattempts: 1, timer_mode: "off", seconds_per_question: null,
+  }, "Finding what to practice…");
 }
 
 // ---------------------------------------------------------------- delete a session
@@ -246,7 +294,7 @@ async function loadTopics() {
   const previous = select.value;
   const grade = $("all-grades").checked ? "" : `?grade=${enc($("grade").value)}`;
   try {
-    const { predefined, custom } = await api(`/api/topics${grade}`);
+    const { predefined, custom } = await api(`/api/topics?subject=${state.subject}${grade ? "&" + grade.slice(1) : ""}`);
     const options = [el("option", { value: "" }, "Choose a topic…")];
     predefined.forEach((g) => options.push(el("optgroup", { label: g.strand },
       g.topics.map((t) => el("option", { value: t }, t)))));
@@ -260,6 +308,35 @@ async function loadTopics() {
     showError(e.message);
   }
   onTopicChange();
+}
+
+// Switch the new-session form between math and English.
+function applySubject() {
+  const info = subjectInfo(state.subject);
+  document.querySelector(`input[name="subject"][value="${state.subject}"]`).checked = true;
+  $("topic-label").textContent = `${info.label} topic`;
+  $("new-topic").placeholder = info.topic_hint || "";
+  $("seed-text").placeholder = info.seed_hint || "";
+  $("grade-note").textContent = state.subject === "english"
+    ? "For English, grade means reading and language level. Pick a lower grade to start with easier material."
+    : "";
+  loadTopics();
+}
+
+function onSubjectChange() {
+  state.subject = document.querySelector('input[name="subject"]:checked').value;
+  localStorage.setItem("subject", state.subject);
+  invalidateSeed("The subject changed.");
+  applySubject();
+}
+
+function onPurposeChange() {
+  const practice = $("purpose").value === "practice";
+  $("purpose-note").textContent = practice
+    ? "Goes after weak spots remembered from earlier sessions first, with problems just within reach and a short lesson in each explanation. Works best after an assessment of the same topic and grade."
+    : "Measures what you know, concept by concept, and finds where gaps start.";
+  if (practice && $("reattempts").value === "0") $("reattempts").value = "1";
+  updateSessionPlan();
 }
 
 function onTopicChange() {
@@ -341,7 +418,7 @@ async function readSeedQuestion() {
       attachment = { name: file.name, media_type: type, data: await fileToBase64(file) };
     }
     state.seed = await api("/api/questions/analyze", {
-      method: "POST", body: { grade: $("grade").value, question_text: text, attachment },
+      method: "POST", body: { subject: state.subject, grade: $("grade").value, question_text: text, attachment },
     });
     renderSeedPreview(state.seed);
   } catch (e) {
@@ -401,6 +478,8 @@ async function startSession(evt) {
   }
   const body = {
     student_name: state.student,
+    subject: state.subject,
+    purpose: $("purpose").value,
     grade: $("grade").value,
     topic,
     seed: seedMode ? state.seed : null,
@@ -411,7 +490,11 @@ async function startSession(evt) {
     seconds_per_question: $("timer-mode").value === "fixed" ? parseInt($("seconds-per-question").value, 10) : null,
   };
   if (body.timer_mode === "off") body.time_limit_minutes = null;
-  loading(seedMode ? "Setting up problems like yours…" : "Mapping the fundamental concepts of this topic…");
+  await launchSession(body, seedMode ? "Setting up problems like yours…" : "Mapping the fundamental concepts of this topic…");
+}
+
+async function launchSession(body, message) {
+  loading(message);
   try {
     const { test_id } = await api("/api/tests", { method: "POST", body });
     await resumeTest(test_id);
@@ -486,10 +569,13 @@ function renderQuestion(q) {
 
   $("q-tags").replaceChildren(
     el("span", { class: "badge neutral" }, `Focus: ${q.focus}${q.also.length ? " + " + q.also.join(", ") : ""}`),
-    el("span", { class: "badge neutral" }, q.question_type === "word" ? "Word problem" : "Direct problem"),
+    el("span", { class: "badge subject" }, subjectInfo(q.subject).label + (q.purpose === "practice" ? " practice" : "")),
+    el("span", { class: "badge neutral" }, typeName(q.subject, q.question_type)),
     el("span", { class: "badge neutral" }, DIMENSION_LABELS[q.dimension]),
-    el("span", { class: "badge neutral" }, PERSPECTIVE_LABELS[q.perspective] || q.perspective),
+    el("span", { class: "badge neutral" }, perspectiveLabel(q.perspective)),
   );
+  $("q-passage").textContent = q.passage || "";
+  $("q-passage").classList.toggle("hidden", !q.passage);
   $("q-level").textContent = levelText(q.difficulty);
   $("q-text").textContent = q.question_text;
   $("q-hint").textContent = q.answer_hint;
@@ -645,6 +731,7 @@ function renderFeedback(q, answer, r) {
   fillList("fb-steps", r.solution_steps);
   $("fb-visual").replaceChildren();
   const vbtn = $("fb-visual-btn");
+  $("fb-visual-box").classList.toggle("hidden", !subjectInfo(q.subject).visual_explanations);
   vbtn.classList.remove("hidden");
   vbtn.textContent = "🖼 Explain with a picture";
   vbtn.onclick = () => loadVisual(state.testId, q.idx, $("fb-visual"), vbtn);
@@ -713,7 +800,8 @@ async function loadVisual(testId, idx, container, btn) {
 }
 
 // ---------------------------------------------------------------- session report
-function reportVisual(testId, q) {
+function reportVisual(testId, q, subject) {
+  if (!subjectInfo(subject).visual_explanations) return null;   // no pictures for this subject
   const box = el("div", { class: "visual-box" });
   const holder = el("div");
   if (q.visual) {
@@ -732,6 +820,10 @@ function renderReport(d) {
   const n = d.narrative;
   if (!a || !n) { showError("This session has no report yet."); openStudent(state.student); return; }
   $("r-title").textContent = `${d.topic}: Grade ${d.grade}`;
+  $("r-title").append(" ", ...sessionBadges(d));
+  const weak = a.concepts.some((c) => !c.external && (c.mastery === "gap" || c.mastery === "developing"));
+  $("r-practice").classList.toggle("hidden", !weak || !!d.seed);   // own-question sessions have their own concept map
+  $("r-practice").onclick = () => startPractice({ subject: d.subject, topic: d.topic, grade: d.grade });
   $("r-delete").onclick = () => deleteSession({ id: d.test_id, topic: d.topic, grade: d.grade, started_at: d.started_at });
   $("r-sub").textContent = `${d.student_name} · ${fmtDate(d.started_at)} · ${d.llm.provider} / ${d.llm.model}`;
   $("r-seed").replaceChildren(...(d.seed ? [el("div", { class: "seed-card" },
@@ -793,13 +885,13 @@ function renderReport(d) {
 
   $("r-breakdown").replaceChildren(
     ...rateRows("Single vs multi-concept", a.accuracy_by_dimension, DIMENSION_LABELS),
-    ...rateRows("Word vs direct", a.accuracy_by_type, TYPE_LABELS),
+    ...rateRows(d.subject === "english" ? "In context vs stand-alone" : "Word vs direct", a.accuracy_by_type, typeLabels(d.subject)),
     ...rateRows("Perspective", a.accuracy_by_perspective, PERSPECTIVE_LABELS),
   );
   $("r-misc").textContent = n.misconception_insights || "No specific misconceptions detected.";
   $("r-timing").textContent = n.timing_insights;
 
-  $("r-questions").replaceChildren(...d.questions.map((q) => questionCard(d.test_id, q)));
+  $("r-questions").replaceChildren(...d.questions.map((q) => questionCard(d.test_id, q, { subject: d.subject })));
 
   fillList("r-strengths", n.strengths);
   fillList("r-improve", n.areas_to_improve);
@@ -808,7 +900,7 @@ function renderReport(d) {
 }
 
 // One answered question with its answers, explanations and picture (report + review screens).
-function questionCard(testId, q, { open = false } = {}) {
+function questionCard(testId, q, { open = false, subject = "math" } = {}) {
   const x = q.analysis || {};
   const cls = q.timed_out ? "warn" : q.is_correct ? "good" : "bad";
   const label = q.timed_out ? "Timed out" : q.is_correct ? "Correct" : "Incorrect";
@@ -820,11 +912,12 @@ function questionCard(testId, q, { open = false } = {}) {
       el("span", { class: "badge neutral" }, MODE_LABELS[q.mode] || q.mode),
       el("span", { class: "badge neutral" }, `Level ${q.difficulty}`),
       (q.attempt_count || 1) > 1 ? el("span", { class: "badge warn" }, `${q.attempt_count} tries`) : null,
-      el("span", { class: "badge neutral" }, q.question_type === "word" ? "Word" : "Direct"),
+      el("span", { class: "badge neutral" }, typeName(subject, q.question_type)),
       el("span", { class: "badge neutral" }, DIMENSION_LABELS[q.dimension]),
       el("span", { class: "small muted" }, `${q.focus} · ${fmtTime(q.time_taken)}${q.time_limit_seconds ? ` / ${fmtTime(q.time_limit_seconds)}` : " (untimed)"}`)),
     el("div", { class: "qa-body" },
       el("p", { class: "small muted" }, `Why asked: ${q.rationale}`),
+      q.passage ? el("blockquote", { class: "passage" }, q.passage) : null,
       el("p", {}, q.question_text),
       mc ? el("p", { class: "small muted" }, q.choices.map((c, i) => `${LETTERS[i]}. ${c}`).join("   ")) : null,
       el("p", {}, el("strong", {}, "Your answer: "),
@@ -839,7 +932,7 @@ function questionCard(testId, q, { open = false } = {}) {
       x.diagnosis ? el("p", {}, el("strong", {}, "Diagnosis: "), x.diagnosis) : null,
       el("p", {}, el("strong", {}, "Solution:")),
       el("ol", { class: "steps" }, q.solution_steps.map((st) => el("li", {}, st))),
-      reportVisual(testId, q)));
+      reportVisual(testId, q, subject)));
   card.open = open;
   return card;
 }
@@ -856,7 +949,7 @@ async function openReview(sessionId = "") {
       + "Questions still open in an unfinished session are not shown.";
     $("rv-session").replaceChildren(el("option", { value: "" }, "All sessions"),
       ...r.sessions.map((s) => el("option", { value: s.test_id },
-        `${s.topic} · grade ${s.grade} · ${fmtDay(s.started_at)}${s.status === "in_progress" ? " (unfinished)" : ""}`)));
+        `${subjectInfo(s.subject).label}${s.purpose === "practice" ? " practice" : ""} · ${s.topic} · grade ${s.grade} · ${fmtDay(s.started_at)}${s.status === "in_progress" ? " (unfinished)" : ""}`)));
     const topics = [...new Set(r.sessions.map((s) => s.topic))].sort();
     $("rv-topic").replaceChildren(el("option", { value: "" }, "All topics"), ...topics.map((t) => el("option", { value: t }, t)));
     $("rv-session").value = sessionId;
@@ -897,14 +990,14 @@ function renderReview() {
       return el("div", { class: "card review-session" },
         el("div", { class: "row-between" },
           el("div", {},
-            el("h3", { class: "mt0" }, `${s.topic} · grade ${s.grade}`),
+            el("h3", { class: "mt0" }, `${s.topic} · grade ${s.grade} `, ...sessionBadges(s)),
             el("div", { class: "small muted" }, `${fmtDate(s.started_at)} · ${correct}/${s.questions.length} correct`
               + (s.status === "in_progress" ? ` · unfinished (${s.questions.length}/${s.num_questions} answered)` : "")),
             s.seed_question ? el("div", { class: "small muted seed-line" }, `Built from your question: ${s.seed_question}`) : null),
           s.status === "completed"
             ? el("button", { class: "btn small-btn", type: "button", onclick: () => openReport(s.test_id) }, "Session report")
             : el("button", { class: "btn small-btn primary", type: "button", onclick: () => resumeTest(s.test_id) }, "Continue")),
-        ...qs.map((q) => questionCard(s.test_id, q, { open: !!sid })));
+        ...qs.map((q) => questionCard(s.test_id, q, { open: !!sid, subject: s.subject })));
     })
     .filter(Boolean);
   $("rv-list").replaceChildren(...(blocks.length ? blocks
@@ -913,10 +1006,15 @@ function renderReview() {
 }
 
 // ---------------------------------------------------------------- holistic progress report
-async function openProgress() {
+async function openProgress(subject) {
+  // Default to the chosen subject, or the other one if the student has only practiced that.
+  const answered = state.answered || {};
+  state.pgSubject = typeof subject === "string" ? subject
+    : answered[state.subject] ? state.subject : (answered.english ? "english" : "math");
+  $("pg-subject").value = state.pgSubject;
   loading("Building the progress report…");
   try {
-    renderProgress(await api(`/api/students/${enc(state.student)}/progress`));
+    renderProgress(await api(`/api/students/${enc(state.student)}/progress?subject=${state.pgSubject}`));
   } catch (e) {
     showError(e.message);
     openStudent(state.student);
@@ -925,7 +1023,9 @@ async function openProgress() {
 
 function renderProgress(p) {
   const s = p.summary;
-  $("pg-title").textContent = `${p.student_name}: progress report`;
+  $("pg-title").textContent = `${p.student_name}: ${subjectInfo(p.subject).label} progress report`;
+  $("pg-practice-card").classList.toggle("hidden", !p.practice_suggestions.length);
+  renderPracticeList($("pg-practice"), p.practice_suggestions);
   $("pg-sub").textContent = s.first_activity
     ? `Practicing since ${fmtDate(s.first_activity)} · last active ${fmtDate(s.last_activity)}` : "";
   $("pg-stats").replaceChildren(
@@ -940,7 +1040,7 @@ function renderProgress(p) {
   renderAbilityChart($("pg-chart"), p.ability_trend);
   $("pg-trend-table").replaceChildren(
     el("tr", {}, el("th", {}, "Date"), el("th", {}, "Topic"), el("th", {}, "Grade"), el("th", {}, "Ability"), el("th", {}, "Score")),
-    ...p.ability_trend.map((t) => el("tr", {}, el("td", {}, fmtDate(t.date)), el("td", {}, t.topic), el("td", {}, t.grade),
+    ...p.ability_trend.map((t) => el("tr", {}, el("td", {}, fmtDate(t.date)), el("td", {}, t.topic + (t.purpose === "practice" ? " (practice)" : "")), el("td", {}, t.grade),
       el("td", {}, `${t.ability.toFixed(1)}/10`), el("td", {}, `${t.score}/${t.answered}`))));
 
   renderCoachSummary(p);
@@ -979,7 +1079,7 @@ function renderProgress(p) {
 
   $("pg-breakdown").replaceChildren(
     ...rateRows("Single vs multi-concept", p.accuracy_by_dimension, DIMENSION_LABELS),
-    ...rateRows("Word vs direct", p.accuracy_by_type, TYPE_LABELS),
+    ...rateRows(p.subject === "english" ? "In context vs stand-alone" : "Word vs direct", p.accuracy_by_type, typeLabels(p.subject)),
     ...rateRows("Perspective", p.accuracy_by_perspective, PERSPECTIVE_LABELS),
   );
   const tm = p.timing;
@@ -1020,7 +1120,7 @@ async function generateCoachSummary() {
   btn.disabled = true;
   $("pg-summary-status").textContent = "Writing the coach summary from all saved sessions…";
   try {
-    const p = await api(`/api/students/${enc(state.student)}/progress/summary`, { method: "POST" });
+    const p = await api(`/api/students/${enc(state.student)}/progress/summary?subject=${state.pgSubject}`, { method: "POST" });
     renderCoachSummary(p);
   } catch (e) {
     showError(e.message);
@@ -1091,7 +1191,7 @@ function renderAbilityChart(container, points) {
     crosshair.setAttribute("x2", x(i));
     crosshair.setAttribute("visibility", "visible");
     tip.replaceChildren(el("strong", {}, `${p.ability.toFixed(1)}/10`), ` · ${p.score}/${p.answered} correct`,
-      el("br"), `${p.topic} (grade ${p.grade})`, el("br"), fmtDate(p.date));
+      el("br"), `${p.topic}${p.purpose === "practice" ? " (practice)" : ""} (grade ${p.grade})`, el("br"), fmtDate(p.date));
     const scale = root.getBoundingClientRect().width / W;
     tip.style.left = `${x(i) * scale}px`;
     tip.style.top = `${y(p.ability) * scale}px`;
@@ -1137,7 +1237,7 @@ $("all-grades").addEventListener("change", loadTopics);
 $("topic-select").addEventListener("change", onTopicChange);
 ["num-questions", "session-time", "reattempts", "timer-mode", "seconds-per-question"].forEach((id) => $(id).addEventListener("change", updateSessionPlan));
 $("custom-time").addEventListener("input", updateSessionPlan);
-updateSessionPlan();
+onPurposeChange();
 $("answer-form").addEventListener("submit", submitAnswer);
 $("save-exit-btn").addEventListener("click", () => openStudent(state.student));
 $("pause-btn").addEventListener("click", pauseQuestion);
@@ -1147,7 +1247,10 @@ $("home-link").addEventListener("click", showHome);
 $("nav-dashboard").addEventListener("click", () => openStudent(state.student));
 $("r-back").addEventListener("click", () => openStudent(state.student));
 $("pg-back").addEventListener("click", () => openStudent(state.student));
-$("progress-btn").addEventListener("click", openProgress);
+$("progress-btn").addEventListener("click", () => openProgress());
+$("pg-subject").addEventListener("change", () => openProgress($("pg-subject").value));
+document.querySelectorAll('input[name="subject"]').forEach((r) => r.addEventListener("change", onSubjectChange));
+$("purpose").addEventListener("change", onPurposeChange);
 $("questions-btn").addEventListener("click", () => openReview());
 $("rv-back").addEventListener("click", () => openStudent(state.student));
 ["rv-session", "rv-topic", "rv-result"].forEach((id) => $(id).addEventListener("change", renderReview));
@@ -1161,4 +1264,10 @@ api("/api/config").then((c) => {
 }).catch(() => {});
 const savedName = localStorage.getItem("studentName");
 if (savedName) $("student-name").value = savedName;
-showHome();
+// Subject wording comes from the server; the UI can start once it has it.
+api("/api/subjects").then(({ subjects }) => {
+  SUBJECTS = Object.fromEntries(subjects.map((x) => [x.key, x]));
+  Object.values(SUBJECTS).forEach((x) => Object.assign(PERSPECTIVE_LABELS, Object.fromEntries(
+    Object.keys(x.perspectives).filter((k) => !PERSPECTIVE_LABELS[k]).map((k) => [k, k[0].toUpperCase() + k.slice(1).replace("_", " ")]))));
+  if (!SUBJECTS[state.subject]) state.subject = "math";
+}).catch(() => {}).finally(showHome);
